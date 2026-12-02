@@ -118,10 +118,11 @@ Diagnostic= { "uri": string, "range": Range,
 ## 6. OMP-side behavior (normative for the extension)
 
 - On `session_start`: scan/connect. On WS close: cleanup + reconnect policy (§2).
-- Cache server state: open editors, latest selection, per-uri diagnostics (pulled lazily
-  after `diagnostics_changed`, TTL 5s to coalesce bursts).
+- Cache server state: open editors and selection. Diagnostics are not cached; tools
+  pull them on demand (`diagnostics_changed` is advisory).
 - On `before_agent_start`: inject one custom message (see format below) when
-  (a) first turn after connect, or (b) the rendered payload differs from the last injection.
+  (a) first turn after connect, or (b) the focus body or workspace roots differ
+  from the last injection.
 - `at_mentioned` → `pi.sendMessage({customType:"ide-mention", content:text, display:true,
   attribution:"user"}, {deliverAs:"nextTurn", triggerTurn:false})`.
 - Tools registered while connected (deregistered/stubbed when not):
@@ -137,26 +138,24 @@ Diagnostic= { "uri": string, "range": Range,
 ### Injected message format
 
 ```
-<ide-context source="<ideName>">
-Workspace folders:
-- /abs/repo-a
-- /abs/repo-b
-Active file: /abs/path.ts (selection lines 12-34)
+<ide-focus source="<ideName>" at="10:46:43Z">
+Workspace: /abs/repo (19 folders)        (only when the roots changed)
+File: src/path.ts (selection lines 12-34)
 <selection language="ts">
 <selected text, hard-capped at 2000 chars>
 </selection>
-Open tabs: a.ts, src/b.ts (max 10, cwd-relative when possible)
-Diagnostics: 2 errors, 1 warning
-- path.ts:12:5 error message…        (max 10 items)
-</ide-context>
+</ide-focus>
 ```
 
-Workspace folders are file URIs on the wire and absolute paths in the injected
-message. Pull them on connection and replace the cached list on `workspace_changed`.
-Both IDE implementations refresh discovery lockfiles when roots change; JetBrains
-includes project base paths and module content roots. Files inside the agent cwd
-use relative paths; files outside it use absolute paths to avoid cross-root ambiguity.
+The message carries only the ambient referent: the file and selection the user is
+looking at, stamped with the snapshot time. Only workspace roots that contain the
+agent cwd are in scope — other projects in the same multi-root window are never
+injected. `Workspace` reports those in-scope roots once per change, collapsed to
+the deepest common directory; later injections omit it. Files inside the agent cwd
+use relative paths; in-scope files outside it use absolute paths to avoid
+cross-root ambiguity.
 
-Omit empty sections; inject nothing when there are no workspace folders, open
-editors, selection, or diagnostics. `display: false`, `attribution: "ide"`,
-`customType: "ide-context"`.
+Open tabs, workspace roots, and diagnostics are pull-only through
+`ide_get_editor_context` / `ide_get_diagnostics`; they are never injected per turn.
+Omit the message entirely when there is no open editor and no selection.
+`display: false`, `attribution: "ide"`, `customType: "ide-focus"`.

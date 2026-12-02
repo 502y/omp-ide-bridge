@@ -18,7 +18,6 @@ import { PROTOCOL_VERSION, type AtMention, type Editor, type InitializeResult, t
 export interface BridgeClientEvents {
 	onSelectionChanged(sel: Selection | null): void;
 	onEditorsChanged(editors: Editor[]): void;
-	onDiagnosticsChanged(uris: string[]): void;
 	onWorkspaceChanged(folders: string[]): void;
 	onAtMentioned(mention: AtMention): void;
 	onClose(): void;
@@ -202,9 +201,6 @@ export class BridgeClient {
 				break;
 			case "editors_changed":
 				this.events.onEditorsChanged(editorList(params.editors));
-				break;
-			case "diagnostics_changed":
-				this.events.onDiagnosticsChanged(stringList(params.uris));
 				break;
 			case "workspace_changed":
 				this.events.onWorkspaceChanged(stringList(params.folders));

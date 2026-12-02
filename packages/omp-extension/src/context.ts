@@ -1,22 +1,18 @@
 /**
- * Renders the cached IDE state into the `<ide-context>` message injected
- * before each agent run. Format is normative (docs/protocol.md §6).
+ * Renders the cached IDE focus — the file and selection the user is looking
+ * at — into the `<ide-focus>` message injected before each agent run.
+ * Format is normative (docs/protocol.md §6).
  */
 
 import { relative, sep } from "node:path";
-import { pathContains, uriToPath, type Diagnostic, type Editor, type Selection } from "./protocol";
+import { pathContains, uriToPath, type Editor, type Selection } from "./protocol";
 
 export interface IdeSnapshot {
-	ideName: string;
-	folders: string[];
 	editors: Editor[];
 	selection: Selection | null;
-	diagnostics: Diagnostic[];
 }
 
 const MAX_SELECTION_CHARS = 2000;
-const MAX_TABS = 10;
-const MAX_DIAGNOSTIC_ITEMS = 10;
 
 const LANG_BY_EXT: Record<string, string> = {
 	ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", mjs: "js", cjs: "js",
@@ -107,65 +103,90 @@ export function formatSelectionStatus(sel: Selection, cwd: string, icon: string,
 	return `${prefix}${shown}${suffix}`;
 }
 
-/** Null when there is nothing worth the model's attention. */
-export function buildIdeContext(snap: IdeSnapshot, cwd: string): string | null {
-	const sections: string[] = [];
-	if (snap.folders.length > 0) {
-		sections.push(`Workspace folders:\n${snap.folders.map((uri) => `- ${uriToPath(uri).replaceAll("\\", "/")}`).join("\n")}`);
+/**
+ * Collapse nested roots — JetBrains reports every module content root — into
+ * their deepest common directory; fall back to the first root plus a count.
+ */
+export function summarizeFolders(folders: string[]): string {
+	const paths = folders.map((uri) => uriToPath(uri).replaceAll("\\", "/").replace(/\/+$/, ""));
+	if (paths.length <= 1) return paths[0] ?? "";
+	let common = paths[0] ?? "";
+	for (const path of paths) {
+		while (common !== "" && path !== common && !path.startsWith(`${common}/`)) {
+			const cut = common.lastIndexOf("/");
+			common = cut > 0 ? common.slice(0, cut) : "";
+		}
+		if (common === "") break;
 	}
+	// A bare drive or filesystem root is not a useful summary; keep the first root.
+	if (/\/./.test(common)) return `${common} (${paths.length} folders)`;
+	return `${paths[0]} (+${paths.length - 1} more)`;
+}
 
+// Case-sensitive on purpose: JetBrains emits lowercase markup, while generic
+// type arguments keep their case (`List<A>`, `Promise<P>`). The `i` flag would
+// turn those generics into tags and delete them.
+const HTML_ANCHOR = /<a\b[^>]*>.*?<\/a>/g;
+const HTML_TAG =
+	/<\/?(?:html|a|b|i|em|strong|code|p|br|span|div|ul|ol|li|table|tr|td|pre|kbd)\b[^>]*>/g;
+const HTML_ENTITY: Record<string, string> = {
+	"&lt;": "<",
+	"&gt;": ">",
+	"&quot;": '"',
+	"&#39;": "'",
+	"&amp;": "&",
+};
+
+/** JetBrains wraps inspection messages in HTML; the model wants plain text. */
+export function stripMarkup(message: string): string {
+	return message
+		.replace(HTML_ANCHOR, "")
+		.replace(HTML_TAG, "")
+		.replace(/&(?:lt|gt|quot|#39|amp);/g, (entity) => HTML_ENTITY[entity] ?? entity)
+		.replace(/\s*\(Ctrl\+F1\)\s*/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/** One-line workspace summary, injected only when the roots changed. */
+export function workspaceSummary(folders: string[]): string | null {
+	return folders.length === 0 ? null : `Workspace: ${summarizeFolders(folders)}`;
+}
+
+/**
+ * Focus body without the `<ide-focus>` envelope. Null when there is no file or
+ * selection to anchor a reference to.
+ */
+export function buildIdeFocus(snap: IdeSnapshot, cwd: string): string | null {
 	const active = snap.editors.find((e) => e.isActive) ?? null;
 	const sel = snap.selection;
+	if (sel === null && active === null) return null;
+
+	const lines: string[] = [];
 
 	if (sel) {
 		const path = displayPath(sel.uri, cwd);
 		const hasRange =
 			sel.start.line !== sel.end.line || sel.start.character !== sel.end.character;
-		sections.push(
+		lines.push(
 			hasRange
-				? `Active file: ${path} (selection lines ${sel.start.line + 1}-${sel.end.line + 1})`
-				: `Active file: ${path} (cursor at line ${sel.start.line + 1})`,
+				? `File: ${path} (selection lines ${sel.start.line + 1}-${sel.end.line + 1})`
+				: `File: ${path} (cursor at line ${sel.start.line + 1})`,
 		);
 		if (sel.text.length > 0) {
 			const lang = langOf(sel.uri);
-			sections.push(
+			lines.push(
 				`<selection${lang ? ` language="${lang}"` : ""}>\n${truncate(sel.text, MAX_SELECTION_CHARS)}\n</selection>`,
 			);
 		}
 	} else if (active) {
-		sections.push(`Active file: ${displayPath(active.uri, cwd)}`);
+		lines.push(`File: ${displayPath(active.uri, cwd)}`);
 	}
 
-	const tabs = snap.editors.map((e) => displayPath(e.uri, cwd));
-	if (tabs.length > 0) {
-		const shown = tabs.slice(0, MAX_TABS);
-		const suffix = tabs.length > MAX_TABS ? ` (+${tabs.length - MAX_TABS} more)` : "";
-		sections.push(`Open tabs: ${shown.join(", ")}${suffix}`);
-	}
+	return lines.join("\n");
+}
 
-	if (snap.diagnostics.length > 0) {
-		const counts: Partial<Record<Diagnostic["severity"], number>> = {};
-		for (const d of snap.diagnostics) {
-			counts[d.severity] = (counts[d.severity] ?? 0) + 1;
-		}
-		const order: Diagnostic["severity"][] = ["error", "warning", "information", "hint"];
-		const summary = order
-			.filter((s) => (counts[s] ?? 0) > 0)
-			.map((s) => `${counts[s]} ${s}s`)
-			.join(", ");
-		const items = snap.diagnostics
-			.slice(0, MAX_DIAGNOSTIC_ITEMS)
-			.map(
-				(d) =>
-					`- ${displayPath(d.uri, cwd)}:${d.range.start.line + 1}:${d.range.start.character + 1} ${d.severity} ${d.message}`,
-			);
-		const more =
-			snap.diagnostics.length > MAX_DIAGNOSTIC_ITEMS
-				? [`- … and ${snap.diagnostics.length - MAX_DIAGNOSTIC_ITEMS} more`]
-				: [];
-		sections.push([`Diagnostics: ${summary}`, ...items, ...more].join("\n"));
-	}
-
-	if (sections.length === 0) return null;
-	return `<ide-context source="${snap.ideName}">\n${sections.join("\n")}\n</ide-context>`;
+/** Wrap a focus body into the message injected on `before_agent_start`. */
+export function wrapIdeFocus(ideName: string, at: string, body: string): string {
+	return `<ide-focus source="${ideName}" at="${at}">\n${body}\n</ide-focus>`;
 }
