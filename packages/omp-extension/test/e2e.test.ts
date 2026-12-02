@@ -9,10 +9,11 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient } from "../src/bridge-client";
-import { buildIdeContext, formatSelectionStatus, type IdeSnapshot } from "../src/context";
+import { buildIdeFocus, formatSelectionStatus, stripMarkup, workspaceSummary, wrapIdeFocus, type IdeSnapshot } from "../src/context";
 import { OmpIdeBridge } from "../src/core";
 import { pickCandidate, scanCandidates } from "../src/lockfile";
 import { pathContains, pathToUri, uriToPath, type AtMention, type Selection } from "../src/protocol";
+import { themeSymbol } from "../index";
 import { MockIdeServer } from "./mock-ide-server";
 
 const PROJ = join(tmpdir(), "omp-ide-test-project");
@@ -110,37 +111,77 @@ describe("OmpIdeBridge e2e", () => {
 		expect(st.candidates[0]?.port).toBe(fx.mock.port);
 	});
 
-	test("secondary-root discovery and live workspace changes reach context", async () => {
+	test("multi-root window scopes focus to the cwd project", async () => {
 		const roots = [PROJ, ELSEWHERE];
 		writeFileSync(join(fx.dir, `${fx.mock.port}.lock`), JSON.stringify({
 			pid: process.pid, workspaceFolders: roots, ideName: "MockIDE",
 			transport: "ws", runningInWindows: process.platform === "win32", authToken: fx.token,
 		}));
 		fx.mock.folders = roots.map(pathToUri);
+		// Active editor and selection live in the sibling root, not the cwd project.
 		fx.mock.selection = {
 			uri: pathToUri(A_TS), start: { line: 0, character: 0 },
 			end: { line: 0, character: 5 }, text: "hello",
 		};
 		fx.bridge.start(ELSEWHERE);
-		await waitFor(() => fx.liveSelections.some((s) => s?.text === "hello"));
-		const initial = fx.bridge.getContextInjection();
-		expect(initial).toContain(`Workspace folders:\n- ${PROJ.replaceAll("\\", "/")}\n- ${ELSEWHERE.replaceAll("\\", "/")}`);
-		expect(initial).toContain(`Active file: ${A_TS.replaceAll("\\", "/")}`);
-		expect(initial).toContain("hello");
-		expect(fx.bridge.getContextInjection()).toBeNull();
+		await waitFor(() => fx.liveSelections.length > 0);
+		// Out-of-scope selection is neither injected nor mirrored in the status line.
+		expect(fx.liveSelections.at(-1)).toBeNull();
+		expect(fx.bridge.peekContextInjection()).toBeNull();
 
-		fx.mock.folders = [pathToUri(ELSEWHERE)];
-		fx.mock.notify("workspace_changed", { folders: fx.mock.folders });
+		// Focusing a file inside the cwd project updates both the focus and the status line.
+		const local = join(ELSEWHERE, "local.ts");
+		fx.mock.notify("selection_changed", {
+			selection: {
+				uri: pathToUri(local), start: { line: 2, character: 0 },
+				end: { line: 2, character: 4 }, text: "code",
+			},
+		});
+		await waitFor(() => fx.liveSelections.some((s) => s?.uri === pathToUri(local)));
 		await waitFor(() => fx.bridge.peekContextInjection() !== null);
-		const updated = fx.bridge.getContextInjection();
-		expect(updated).toContain(`Workspace folders:\n- ${ELSEWHERE.replaceAll("\\", "/")}\nActive file:`);
+		const focus = fx.bridge.getContextInjection();
+		expect(focus).toContain(`Workspace: ${ELSEWHERE.replaceAll("\\", "/")}\n`);
+		expect(focus).toContain("File: local.ts (selection lines 3-3)");
+		expect(focus).not.toContain("a.ts");
+
+		// Moving the IDE focus to the other project stops the injection but keeps
+		// the last local path in the status line.
+		const before = fx.liveSelections.length;
+		fx.mock.editors = [{ uri: pathToUri(A_TS), isActive: true }];
+		fx.mock.notify("editors_changed", { editors: fx.mock.editors });
+		fx.mock.notify("selection_changed", {
+			selection: {
+				uri: pathToUri(A_TS), start: { line: 0, character: 0 },
+				end: { line: 0, character: 3 }, text: "abc",
+			},
+		});
+		await waitFor(() => fx.liveSelections.length > before);
+		expect(fx.liveSelections.at(-1)?.uri).toBe(pathToUri(local));
+		expect(fx.bridge.peekContextInjection()).toBeNull();
+	});
+
+	test("forced connection to a folderless window keeps focus", async () => {
+		writeFileSync(join(fx.dir, `${fx.mock.port}.lock`), JSON.stringify({
+			pid: process.pid, workspaceFolders: [], ideName: "MockIDE",
+			transport: "ws", runningInWindows: process.platform === "win32", authToken: fx.token,
+		}));
+		fx.mock.folders = [];
+		fx.mock.editors = [{ uri: pathToUri(A_TS), isActive: true }];
+		fx.mock.selection = {
+			uri: pathToUri(A_TS), start: { line: 4, character: 0 },
+			end: { line: 6, character: 2 }, text: "code",
+		};
+		fx.bridge.start(PROJ);
+		expect(await fx.bridge.connectTo(fx.mock.port)).toBe(true);
+		await waitFor(() => fx.bridge.connected);
+		await waitFor(() => fx.bridge.peekContextInjection() !== null);
+		expect(fx.bridge.peekContextInjection()).toContain("File: src/a.ts (selection lines 5-7)");
 	});
 
 	test("rejects a wrong auth token with close 1008", async () => {
 		const client = new BridgeClient(fx.mock.port, "wrong-token", {
 			onSelectionChanged: () => {},
 			onEditorsChanged: () => {},
-			onDiagnosticsChanged: () => {},
 			onWorkspaceChanged: () => {},
 			onAtMentioned: () => {},
 			onClose: () => {},
@@ -161,7 +202,7 @@ describe("OmpIdeBridge e2e", () => {
 		fx.bridge.start(PROJ);
 		await waitFor(() => fx.bridge.connected);
 		// initial pull yields one active-file injection; consume it, then dedupe
-		expect(fx.bridge.getContextInjection()).toContain("Active file: src/a.ts");
+		expect(fx.bridge.getContextInjection()).toContain("File: src/a.ts");
 		expect(fx.bridge.getContextInjection()).toBeNull();
 
 		fx.mock.notify("selection_changed", {
@@ -178,10 +219,11 @@ describe("OmpIdeBridge e2e", () => {
 
 		const first = fx.bridge.getContextInjection();
 		expect(first).not.toBeNull();
-		expect(first).toContain(`Active file: src/a.ts (selection lines 12-14)`);
+		expect(first).toContain(`File: src/a.ts (selection lines 12-14)`);
 		expect(first).toContain('<selection language="ts">');
 		expect(first).toContain("const b = 2;");
-		expect(first).toContain("Open tabs: src/a.ts");
+		expect(first).not.toContain("Open tabs:");
+		expect(first).not.toContain("Diagnostics:");
 		expect(first).toContain('source="MockIDE"');
 		// getContextInjection consumes the pending injection; next call dedupes.
 		expect(fx.bridge.getContextInjection()).toBeNull();
@@ -199,14 +241,15 @@ describe("OmpIdeBridge e2e", () => {
 		expect(fx.bridge.getContextInjection()).toContain("selection lines 1-1");
 	});
 
-	test("diagnostics are pulled after diagnostics_changed and injected", async () => {
-		fx.bridge.start(PROJ);
-		await waitFor(() => fx.bridge.connected);
-		await waitFor(() => fx.mock.countCalls("getDiagnostics") >= 1); // initial pull
-		fx.bridge.getContextInjection(); // consume initial active-file injection
-		const before = fx.mock.countCalls("getDiagnostics");
-
+	test("diagnostics stay pull-only, cleaned, and severity-filtered", async () => {
 		fx.mock.diagnostics = [
+			{
+				uri: pathToUri(A_TS),
+				range: { start: { line: 11, character: 4 }, end: { line: 11, character: 9 } },
+				severity: "warning",
+				message: "<html>Unused import statement</html>",
+				source: "insp",
+			},
 			{
 				uri: pathToUri(A_TS),
 				range: { start: { line: 11, character: 4 }, end: { line: 11, character: 9 } },
@@ -215,13 +258,25 @@ describe("OmpIdeBridge e2e", () => {
 				source: "tsc",
 			},
 		];
-		fx.mock.notify("diagnostics_changed", { uris: [pathToUri(A_TS)] });
+		fx.bridge.start(PROJ);
+		await waitFor(() => fx.bridge.connected);
+		expect(fx.mock.countCalls("getDiagnostics")).toBe(0); // no eager pull
+		fx.bridge.getContextInjection(); // consume focus
 
-		await waitFor(() => fx.mock.countCalls("getDiagnostics") > before);
-		await waitFor(() => fx.bridge.peekContextInjection() !== null);
-		const ctx = fx.bridge.getContextInjection();
-		expect(ctx).toContain("Diagnostics: 1 errors");
-		expect(ctx).toContain("src/a.ts:12:5 error cannot assign string to number");
+		const all = (await fx.bridge.getDiagnostics()) as {
+			diagnostics: Array<{ severity: string; message: string }>;
+		};
+		expect(all.diagnostics.map((d) => d.severity)).toEqual(["error", "warning"]);
+		expect(all.diagnostics[1]?.message).toBe("Unused import statement");
+
+		const errors = (await fx.bridge.getDiagnostics(undefined, "error")) as {
+			diagnostics: Array<{ severity: string }>;
+		};
+		expect(errors.diagnostics.map((d) => d.severity)).toEqual(["error"]);
+		await expect(fx.bridge.getDiagnostics(undefined, "fatal")).rejects.toThrow(
+			"Unknown diagnostic severity",
+		);
+		expect(fx.bridge.peekContextInjection()).toBeNull();
 	});
 
 	test("at_mentioned reaches the host callback", async () => {
@@ -298,7 +353,7 @@ describe("OmpIdeBridge e2e", () => {
 		expect(diag.positionConvention).toBe("0-based (LSP)");
 	});
 
-	test("closing all editors clears selection while retaining workspace context", async () => {
+	test("closing all editors stops focus injection", async () => {
 		fx.bridge.start(PROJ);
 		await waitFor(() => fx.bridge.connected);
 		fx.bridge.getContextInjection(); // consume initial
@@ -316,10 +371,8 @@ describe("OmpIdeBridge e2e", () => {
 
 		fx.mock.notify("editors_changed", { editors: [] });
 		await waitFor(() => fx.liveSelections.at(-1) === null);
-		const context = fx.bridge.peekContextInjection();
-		expect(context).toContain("Workspace folders:");
-		expect(context).not.toContain("Active file:");
-		expect(context).not.toContain("some code");
+		// No referent left: nothing is injected, not even the workspace roots.
+		expect(fx.bridge.peekContextInjection()).toBeNull();
 	});
 
 	test("null selection with editors still open keeps last selection", async () => {
@@ -461,35 +514,62 @@ describe("path helpers", () => {
 	});
 });
 
-describe("buildIdeContext", () => {
+describe("buildIdeFocus", () => {
 	const base: IdeSnapshot = {
-		ideName: "MockIDE",
-		folders: [],
 		editors: [],
 		selection: null,
-		diagnostics: [],
 	};
 
 	test("empty snapshot injects nothing", () => {
-		expect(buildIdeContext(base, PROJ)).toBeNull();
+		expect(buildIdeFocus(base, PROJ)).toBeNull();
 	});
 
 	test("active file without selection still reported", () => {
-		const out = buildIdeContext(
+		const out = buildIdeFocus(
 			{ ...base, editors: [{ uri: pathToUri(A_TS), isActive: true }] },
 			PROJ,
 		);
-		expect(out).toContain("Active file: src/a.ts");
-		expect(out).not.toContain("<selection");
+		expect(out).toBe("File: src/a.ts");
 	});
 
-	test("tabs capped at 10 with overflow count", () => {
-		const editors = Array.from({ length: 15 }, (_, i) => ({
-			uri: pathToUri(join(PROJ, `f${i}.ts`)),
-			isActive: false,
-		}));
-		const out = buildIdeContext({ ...base, editors }, PROJ);
-		expect(out).toContain("(+5 more)");
+	test("tabs and diagnostics never enter the per-turn message", () => {
+		const editors = [
+			{ uri: pathToUri(A_TS), isActive: true },
+			...Array.from({ length: 14 }, (_, i) => ({
+				uri: pathToUri(join(PROJ, `f${i}.ts`)),
+				isActive: false,
+			})),
+		];
+		expect(buildIdeFocus({ ...base, editors }, PROJ)).toBe("File: src/a.ts");
+	});
+
+	test("workspace roots collapse into one line", () => {
+		const folders = [PROJ, join(PROJ, "src"), join(PROJ, "src", "deep")].map(pathToUri);
+		const root = PROJ.replaceAll("\\", "/").replace(/\/+$/, "");
+		expect(workspaceSummary(folders)).toBe(`Workspace: ${root} (3 folders)`);
+		expect(workspaceSummary([])).toBeNull();
+	});
+
+	test("wrapIdeFocus stamps source and snapshot time", () => {
+		expect(wrapIdeFocus("MockIDE", "10:46:43Z", "File: src/a.ts")).toBe(
+			'<ide-focus source="MockIDE" at="10:46:43Z">\nFile: src/a.ts\n</ide-focus>',
+		);
+	});
+
+	test("stripMarkup flattens JetBrains inspection HTML", () => {
+		expect(stripMarkup("<html>Unused import statement</html>")).toBe("Unused import statement");
+		expect(
+			stripMarkup(
+				`'@return' tag description is missing <a href="#inspection/JavadocDeclaration" color="7AB4C9" >more…</a> (Ctrl+F1)`,
+			),
+		).toBe("'@return' tag description is missing");
+		expect(stripMarkup("Unchecked assignment: 'A' to 'A&lt;java.util.List&lt;V&gt;&gt;'")).toBe(
+			"Unchecked assignment: 'A' to 'A<java.util.List<V>>'",
+		);
+		// Case-sensitive tag matching preserves generic type arguments.
+		expect(stripMarkup("List<A> to List<B>")).toBe("List<A> to List<B>");
+		expect(stripMarkup("X<I> vs X<B>")).toBe("X<I> vs X<B>");
+		expect(stripMarkup("Promise<P>")).toBe("Promise<P>");
 	});
 
 	test("formatSelectionStatus: range, caret, and cwd-relative paths", () => {
@@ -570,7 +650,7 @@ describe("buildIdeContext", () => {
 	});
 
 	test("selection text truncated at 2000 chars", () => {
-		const out = buildIdeContext(
+		const out = buildIdeFocus(
 			{
 				...base,
 				selection: {
@@ -584,5 +664,14 @@ describe("buildIdeContext", () => {
 		);
 		expect(out).toContain("… (truncated)");
 		expect(out!.length).toBeLessThan(2400);
+	});
+
+	test("themeSymbol: OMP 19.2+ symbols.symbol, legacy symbol, or no theme", () => {
+		expect(themeSymbol({ theme: { symbols: { symbol: (key) => `new:${key}` } } }, "icon.file"))
+			.toBe("new:icon.file");
+		expect(themeSymbol({ theme: { symbol: (key) => `old:${key}` } }, "icon.file"))
+			.toBe("old:icon.file");
+		expect(themeSymbol({ theme: {} }, "icon.file")).toBe("");
+		expect(themeSymbol({}, "icon.file")).toBe("");
 	});
 });

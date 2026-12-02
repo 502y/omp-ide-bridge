@@ -10,8 +10,8 @@
 > 这是 [Oh My Pi](https://github.com/can1357/oh-my-pi) 的非官方社区集成。
 > 本项目与 Oh My Pi 维护者无从属关系，也未获得其背书。
 
-为 OMP 编程代理提供实时 IDE 集成：代理会在每轮对话中自动获知**你打开了哪些文件、
-选中了什么内容，以及语言服务器报告了哪些问题**。
+为 OMP 编程代理提供实时 IDE 集成：代理会在每轮对话中知道**你正在看哪个文件、
+选中了什么内容**，并能按需获取打开的文件列表或诊断信息。
 
 ## 安装
 
@@ -70,7 +70,7 @@ cd packages/jetbrains-plugin
 │  IDE (server)           │          │  OMP terminal (client)   │
 │  vscode-extension /     │  ws://   │  packages/omp-extension  │
 │  jetbrains-plugin       │ ◀──────▶ │                          │
-│  WS server 127.0.0.1    │ JSON-RPC │  · injects <ide-context> │
+│  WS server 127.0.0.1    │ JSON-RPC │  · injects <ide-focus>   │
 │  writes ~/.omp/ide/     │          │    before every turn     │
 │  <port>.lock            │          │  · ide_* tools, /ide cmd │
 └─────────────────────────┘          └──────────────────────────┘
@@ -80,7 +80,7 @@ cd packages/jetbrains-plugin
 
 | 包 | 职责 | 状态 |
 |---|---|---|
-| `packages/omp-extension` | OMP 侧客户端、上下文注入和工具 | TypeScript 检查 + 27 项 Bun 集成测试 |
+| `packages/omp-extension` | OMP 侧客户端、焦点注入和工具 | TypeScript 检查 + 40 项 Bun 集成测试 |
 | `packages/vscode-extension` | VS Code / Cursor / Windsurf / VSCodium 服务端 | TypeScript 检查 + 跨平台 smoke 测试 |
 | `packages/jetbrains-plugin` | IntelliJ Platform 服务端（IDEA、PyCharm 等） | `buildPlugin` + IC 2023.1.7 和 2024.3.1 插件验证器检查 |
 
@@ -93,33 +93,31 @@ cd packages/jetbrains-plugin
 2. OMP 在会话启动时扫描该目录，优先选择工作区包含代理当前目录的 IDE；新建集成终端
    也可以通过 `$OMP_IDE_PORT` 精确指定端口。连接时，认证令牌通过
    `x-omp-ide-authorization` WebSocket 升级请求头发送。
-3. 每轮代理执行前，扩展会注入一条隐藏消息：
+3. 每轮代理执行前，扩展会注入一条隐藏的焦点消息：
 
    ```text
-   <ide-context source="VS Code">
-   Workspace folders:
-   - /projects/repo-a
-   - /projects/repo-b
-   Active file: src/foo.ts (selection lines 12-34)
+   <ide-focus source="VS Code" at="10:46:43Z">
+   Workspace: /projects/repo-a (3 folders)
+   File: src/foo.ts (selection lines 12-34)
    <selection language="ts">…</selection>
-   Open tabs: a.ts, src/b.ts
-   Diagnostics: 2 errors, 1 warning
-   - src/foo.ts:12:5 error …
-   </ide-context>
+   </ide-focus>
    ```
 
-   重复上下文会被去重；内容没有变化时不会重复消耗 token。
+   每轮只推送当前文件和选区；工作区根目录仅在其变化时出现一次。重复内容会被去重，
+   焦点没有变化时不会重复消耗 token。
 4. IDE 主动推送 `selection_changed`、`editors_changed` 和 `diagnostics_changed`
-   通知；OMP 经过防抖后按需拉取诊断信息。
+   通知。打开的文件列表、工作区根目录和诊断信息只通过 `ide_get_editor_context` /
+   `ide_get_diagnostics` 按需拉取，不会进入每轮消息。
 5. 在 IDE 中选中代码并执行 **“OMP: Mention Selection”**，会通过
    `at_mentioned` 将该片段加入下一轮对话。
 
 ## 在 OMP 中使用
 
 - 直接对话：代理会在每轮自动看到当前文件和选区。
-- 多仓库工作区：在 VS Code 工作区添加文件夹，或在 JetBrains 中附加模块/content roots。从任一已登记根目录启动 OMP 均可发现 IDE；上下文包含所有根目录，并随目录增删更新。OMP 当前目录之外的文件使用绝对路径；工具的相对路径仍以 OMP 当前目录为基准。
+- 多仓库工作区：在 VS Code 工作区添加文件夹，或在 JetBrains 中附加模块/content roots。从任一已登记根目录启动 OMP 均可发现 IDE；根目录变化时会以一行摘要上报一次。焦点只取包含 OMP 当前目录的根目录下的文件，同一窗口里的其他项目不会被推送，只能按需拉取。当前目录之外的焦点文件使用绝对路径；工具的相对路径仍以 OMP 当前目录为基准。
 - 每次只连接一个 IDE 服务；独立 IDE 服务之间使用 `/ide <n>` 切换。动态多根目录发现需要同时更新 OMP 扩展和相应 IDE 插件。
 - 状态栏文件图标在每次 IDE 选区更新时跟随 OMP 当前的符号预设（Unicode、Nerd Font 或 ASCII）及主题自定义图标。
+- 状态栏保留当前会话项目内最后一次的选区；多个 OMP 窗口共用同一个 IDE 窗口时，其他项目的焦点不会覆盖它。
 - 文件状态项最多占终端宽度的 80%，窗口缩放时自动刷新。长路径优先保留第一级目录和文件名，省略中间目录；极窄窗口下先缩减目录信息，再缩短文件名。无法获取终端尺寸时按 80 列计算。
 - `/ide`：查看连接状态和发现的 IDE；`/ide 2`：连接第 2 个 IDE；`/ide off`：断开连接。
 - 连接后模型可以调用：`ide_get_editor_context`、`ide_open_file`、
@@ -150,8 +148,9 @@ JetBrains 插件。
 - 每个 IDE 窗口都会生成随机认证令牌。
 - WebSocket 入站消息大小限制为 16 MiB。
 - 本仓库没有实现遥测或外部网络请求。
-- 选中文本和诊断信息只会发送给本地运行的 OMP 进程；之后，OMP 配置的模型提供商可能会
-  将其作为代理上下文接收。
+- 焦点消息（文件路径 + 选中文本）只会发送给本地运行的 OMP 进程；之后，OMP 配置的
+  模型提供商可能会将其作为代理上下文接收。诊断信息和打开的文件列表只有在模型调用
+  对应工具时才会发送。
 - `executeCode` 被有意设为不支持。
 
 漏洞报告方式和威胁模型详见 [SECURITY.md](SECURITY.md)。

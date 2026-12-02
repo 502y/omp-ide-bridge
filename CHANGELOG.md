@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The project follows semantic versioning after the first stable release; pre-1.0 releases may change integration details.
 
+## Unreleased
+
+### Fixed
+
+- Adapt the status-bar file symbol lookup to OMP 19.2.0, which moved `theme.symbol(key)` to `theme.symbols.symbol(key)`. Older OMP releases remain supported through a fallback, and a missing theme no longer throws during selection updates.
+
+## 0.1.5 - 2026-11-10
+
+### Changed
+
+- Inject only the IDE focus (active file + selection) each turn, stamped with the snapshot time. Workspace roots collapse to one line and are reported only when they change; open tabs and diagnostics are pull-only through `ide_get_editor_context` / `ide_get_diagnostics`. The injected message is now `<ide-focus>` (`customType: "ide-focus"`), replacing `<ide-context>` and its per-turn folder, tab, and diagnostics lists. On a 19-root JetBrains workspace this cuts the per-turn payload from ~1.4k tokens to roughly 50–120.
+- `ide_get_diagnostics` accepts an optional `severity` filter, sorts errors first, and strips JetBrains HTML markup and `(Ctrl+F1)` hints. Diagnostics are no longer cached or pulled eagerly after `diagnostics_changed`.
+
+### Fixed
+
+- Scope the per-turn focus to the workspace roots that contain the agent cwd. A shared multi-root IDE window no longer pushes another project's active file or selection into the session; pull tools still see the whole window.
+- Keep the status line on the last selection seen inside the session's project, so two OMP windows on one IDE window neither mirror another project's focus nor lose their own last path.
+- Ambient focus uses the IDE's current selection instead of the last non-empty one, so a stale selection is no longer presented as the current focus. The status line still keeps the last selection.
+
 ## 0.1.4 - 2026-11-09
 
 ### Fixed

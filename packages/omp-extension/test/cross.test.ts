@@ -134,11 +134,10 @@ describe("cross: omp client (Bun) × vscode server build (Node)", () => {
 		await waitFor(() => fx.bridge.peekContextInjection() !== null);
 		const ctx = fx.bridge.getContextInjection();
 		expect(ctx).toContain('source="FakeCode"');
-		expect(ctx).toContain("Active file: src/a.ts (selection lines 5-7)");
+		expect(ctx).toContain("File: src/a.ts (selection lines 5-7)");
 		expect(ctx).toContain("export const answer = 42;");
-		expect(ctx).toContain("Open tabs: src/a.ts, src/b.ts");
-		expect(ctx).toContain("Diagnostics: 1 errors");
-		expect(ctx).toContain("src/a.ts:5:7 error unused constant");
+		expect(ctx).not.toContain("Open tabs:");
+		expect(ctx).not.toContain("Diagnostics:");
 
 		// server-pushed selection notification re-arms the injection
 		send(fx.child, {
@@ -152,7 +151,7 @@ describe("cross: omp client (Bun) × vscode server build (Node)", () => {
 		});
 		await waitFor(() => fx.bridge.peekContextInjection() !== null);
 		expect(fx.bridge.getContextInjection()).toContain(
-			"Active file: src/b.ts (selection lines 1-3)",
+			"File: src/b.ts (selection lines 1-3)",
 		);
 
 		// request proxying

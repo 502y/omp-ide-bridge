@@ -12,9 +12,9 @@
 > Unofficial community integration for [Oh My Pi](https://github.com/can1357/oh-my-pi).
 > This project is not affiliated with or endorsed by the Oh My Pi maintainers.
 
-Live IDE integration for the OMP coding agent: the agent learns **which files you
-have open, what you have selected, and what the language server is reporting** on
-every turn, automatically.
+Live IDE integration for the OMP coding agent: every turn the agent knows **which
+file you are looking at and what you have selected**, and can pull open tabs or
+diagnostics on demand.
 
 ## Install
 
@@ -74,7 +74,7 @@ IntelliJ IDEA Community 2023.1.7 and 2024.3.1. Runtime-only checks are tracked i
 │  IDE (server)           │          │  OMP terminal (client)   │
 │  vscode-extension /     │  ws://   │  packages/omp-extension  │
 │  jetbrains-plugin       │ ◀──────▶ │                          │
-│  WS server 127.0.0.1    │ JSON-RPC │  · injects <ide-context> │
+│  WS server 127.0.0.1    │ JSON-RPC │  · injects <ide-focus>   │
 │  writes ~/.omp/ide/     │          │    before every turn     │
 │  <port>.lock            │          │  · ide_* tools, /ide cmd │
 └─────────────────────────┘          └──────────────────────────┘
@@ -84,7 +84,7 @@ Wire contract: [docs/protocol.md](docs/protocol.md). Packages:
 
 | Package | Role | Status |
 |---|---|---|
-| `packages/omp-extension` | OMP-side client + context injection + tools | TypeScript checks + 27 Bun integration tests |
+| `packages/omp-extension` | OMP-side client + focus injection + tools | TypeScript checks + 40 Bun integration tests |
 | `packages/vscode-extension` | VS Code / Cursor / Windsurf / VSCodium server | TypeScript checks + cross-platform smoke suite |
 | `packages/jetbrains-plugin` | IntelliJ-platform server (IDEA, PyCharm, …) | `buildPlugin` + verifier coverage for IC 2023.1.7 and 2024.3.1 |
 
@@ -98,33 +98,31 @@ Wire contract: [docs/protocol.md](docs/protocol.md). Packages:
    contains the agent's cwd (or `$OMP_IDE_PORT` for a newly opened integrated
    terminal), and connects with the token in the
    `x-omp-ide-authorization` upgrade header.
-3. Before every agent turn, the extension injects one hidden message:
+3. Before every agent turn, the extension injects one hidden focus message:
 
    ```
-   <ide-context source="VS Code">
-   Workspace folders:
-   - /projects/repo-a
-   - /projects/repo-b
-   Active file: src/foo.ts (selection lines 12-34)
+   <ide-focus source="VS Code" at="10:46:43Z">
+   Workspace: /projects/repo-a (3 folders)
+   File: src/foo.ts (selection lines 12-34)
    <selection language="ts">…</selection>
-   Open tabs: a.ts, src/b.ts
-   Diagnostics: 2 errors, 1 warning
-   - src/foo.ts:12:5 error …
-   </ide-context>
+   </ide-focus>
    ```
 
-   Re-injection is deduped — unchanged context costs zero tokens.
+   Only the file and selection are pushed; the workspace line appears once per
+   root change. Re-injection is deduped — an unchanged focus costs zero tokens.
 4. The IDE pushes `selection_changed` / `editors_changed` / `diagnostics_changed`
-   notifications; OMP pulls diagnostics lazily (debounced).
+   notifications. Open tabs, workspace roots, and diagnostics are pull-only through
+   `ide_get_editor_context` / `ide_get_diagnostics` and never enter the per-turn message.
 5. Selecting code and running **"OMP: Mention Selection"** in the IDE queues the
    snippet into the next turn (`at_mentioned`).
 
 ## Usage in OMP
 
 - Just talk — the agent sees your active file/selection each turn.
-- Multi-repository workspaces: add folders to a VS Code workspace, or attach modules/content roots in JetBrains. OMP can discover the IDE from any listed root and includes all roots in its context, updating them when folders change. Files outside OMP's cwd use absolute paths; relative tool paths still resolve against its cwd.
+- Multi-repository workspaces: add folders to a VS Code workspace, or attach modules/content roots in JetBrains. OMP can discover the IDE from any listed root and reports the roots once when they change. Focus stays scoped to the roots that contain OMP's cwd, so a shared window never pushes another project's active file; other roots are pull-only. In-scope files outside OMP's cwd use absolute paths; relative tool paths still resolve against its cwd.
 - One IDE connection is active at a time; use `/ide <n>` to switch between separate IDE servers. Update the OMP extension and the relevant IDE plugin to get dynamic multi-root discovery.
 - The status-bar file icon follows OMP's current symbol preset (Unicode, Nerd Font, or ASCII) and theme overrides on each IDE selection update.
+- The status line keeps the last selection seen inside the session's own project; another project's focus in a shared IDE window never overwrites it.
 - The file status uses at most 80% of the terminal width and refreshes on resize. Long paths preserve the first directory and filename before intermediate directories; extremely narrow terminals shorten directory context, then the filename. Without terminal dimensions, an 80-column terminal is assumed.
 - `/ide` — connection status + discovered IDEs; `/ide 2` — connect to #2; `/ide off`.
 - Tools the model can call while connected:
@@ -155,8 +153,10 @@ JetBrains plugin on Linux.
 - Every IDE window generates a random authentication token.
 - Incoming WebSocket messages are capped at 16 MiB.
 - No telemetry or remote service calls are implemented.
-- Selected text and diagnostics are sent only to the locally running OMP process;
-  OMP's configured model provider may then receive them as part of the agent context.
+- The focus message (file path + selected text) is sent only to the locally running
+  OMP process; OMP's configured model provider may then receive it as part of the
+  agent context. Diagnostics and open tabs are sent only when the model calls the
+  corresponding tool.
 - `executeCode` is intentionally unsupported.
 
 See [SECURITY.md](SECURITY.md) for reporting and threat-model details.

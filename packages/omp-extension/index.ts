@@ -1,6 +1,7 @@
 /**
  * OMP IDE Bridge — connects OMP to a running IDE (VS Code family / JetBrains)
- * so every turn sees the active file, selection, open tabs, and diagnostics.
+ * so every turn knows the file and selection you are looking at.
+ * Open tabs, workspace roots, and diagnostics stay pull-only through tools.
  *
  * Wire protocol: ../../docs/protocol.md (IDE = WS server, OMP = client).
  */
@@ -12,9 +13,19 @@ import { scanCandidates } from "./src/lockfile";
 import type { AtMention, Selection } from "./src/protocol";
 
 interface UiHandle {
-	readonly theme: { symbol(key: "icon.file"): string };
+	readonly theme?: {
+		/** OMP 19.2+ exposes symbol lookup through a ThemeSymbols instance. */
+		readonly symbols?: { symbol(key: string): string };
+		/** OMP <= 19.1 exposed symbol lookup directly on the theme. */
+		readonly symbol?: (key: string) => string;
+	};
 	notify(text: string, level?: string): void;
 	setStatus(key: string, text: string): void;
+}
+
+/** Resolve a theme symbol across OMP versions without throwing when absent. */
+export function themeSymbol(ui: Pick<UiHandle, "theme">, key: string): string {
+	return ui.theme?.symbols?.symbol(key) ?? ui.theme?.symbol?.(key) ?? "";
 }
 
 function text(text: string, details: Record<string, unknown> = {}, isError = false) {
@@ -29,7 +40,7 @@ export default function ideBridge(pi: ExtensionAPI) {
 	let selection: Selection | null = null;
 	const refreshStatus = () => {
 		ui?.setStatus("ide", selection === null ? "" : formatSelectionStatus(
-			selection, cwd, ui.theme.symbol("icon.file"), process.stdout.columns ?? 80,
+			selection, cwd, themeSymbol(ui, "icon.file"), process.stdout.columns ?? 80,
 		));
 	};
 
@@ -68,13 +79,14 @@ export default function ideBridge(pi: ExtensionAPI) {
 		ui = null;
 	});
 
-	// Per-turn injection of the live IDE state (deduped inside the bridge).
+	// Per-turn focus injection (file + selection); ambient IDE state stays
+	// pull-only through the ide_* tools.
 	pi.on("before_agent_start", async () => {
 		const content = bridge.getContextInjection();
 		if (content === null) return;
 		return {
 			message: {
-				customType: "ide-context",
+				customType: "ide-focus",
 				content,
 				display: false,
 				attribution: "ide",
@@ -130,13 +142,23 @@ export default function ideBridge(pi: ExtensionAPI) {
 		name: "ide_get_diagnostics",
 		label: "IDE Diagnostics",
 		description:
-			"Get language-server diagnostics (errors/warnings) from the connected IDE, optionally for one file. Positions in the result are 0-based (LSP convention).",
+			"Get diagnostics from the connected IDE, optionally for one file and one severity. Errors come first; JetBrains HTML markup is stripped. Positions in the result are 0-based (LSP convention).",
 		parameters: z.object({
 			path: z.string().optional().describe("Restrict to this file"),
+			severity: z
+				.string()
+				.optional()
+				.describe("Only this severity: error | warning | information | hint"),
 		}),
-		async execute(_id, params: { path?: string }, _signal, _onUpdate, _ctx) {
+		async execute(
+			_id,
+			params: { path?: string; severity?: string },
+			_signal,
+			_onUpdate,
+			_ctx,
+		) {
 			try {
-				const res = await bridge.getDiagnostics(params.path);
+				const res = await bridge.getDiagnostics(params.path, params.severity);
 				return text(JSON.stringify(res, null, 2));
 			} catch (err) {
 				return text(`IDE diagnostics failed: ${(err as Error).message}`, {}, true);

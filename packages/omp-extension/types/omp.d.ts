@@ -7,7 +7,10 @@
  */
 declare module "@oh-my-pi/pi-coding-agent" {
 	export interface ExtensionUIContextLike {
-		readonly theme: { symbol(key: "icon.file"): string };
+		readonly theme?: {
+			readonly symbols?: { symbol(key: string): string };
+			readonly symbol?: (key: string) => string;
+		};
 		notify(text: string, level?: string): void;
 		setStatus(key: string, text: string): void;
 	}
