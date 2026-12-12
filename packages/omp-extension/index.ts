@@ -1,18 +1,21 @@
 /**
  * OMP IDE Bridge — connects OMP to a running IDE (VS Code family / JetBrains)
- * so every turn sees the active file, selection, open tabs, and diagnostics.
+ * so every turn knows the file and selection you are looking at.
+ * Open tabs, workspace roots, and diagnostics stay pull-only through tools.
  *
  * Wire protocol: ../../docs/protocol.md (IDE = WS server, OMP = client).
  */
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { AutoDiff } from "./src/auto-diff";
 import { formatSelectionStatus } from "./src/context";
 import { OmpIdeBridge } from "./src/core";
 import { scanCandidates } from "./src/lockfile";
 import type { AtMention, Selection } from "./src/protocol";
+import { themeFileIcon, type HostTheme } from "./src/theme";
 
 interface UiHandle {
-	readonly theme: { symbol(key: "icon.file"): string };
+	readonly theme?: HostTheme;
 	notify(text: string, level?: string): void;
 	setStatus(key: string, text: string): void;
 }
@@ -28,9 +31,21 @@ export default function ideBridge(pi: ExtensionAPI) {
 	let cwd = "";
 	let selection: Selection | null = null;
 	const refreshStatus = () => {
-		ui?.setStatus("ide", selection === null ? "" : formatSelectionStatus(
-			selection, cwd, ui.theme.symbol("icon.file"), process.stdout.columns ?? 80,
-		));
+		if (ui === null) return;
+		// Runs inside the bridge's WebSocket and stdout resize callbacks, where
+		// the host turns a throw into a fatal uncaughtException. The status line
+		// is cosmetic, so a bad selection/theme shape must only clear it.
+		try {
+			ui.setStatus("ide", selection === null ? "" : formatSelectionStatus(
+				selection, cwd, themeFileIcon(ui.theme), process.stdout.columns ?? 80,
+			));
+		} catch {
+			try {
+				ui.setStatus("ide", "");
+			} catch {
+				/* never throw from status */
+			}
+		}
 	};
 
 	const bridge = new OmpIdeBridge({
@@ -52,8 +67,36 @@ export default function ideBridge(pi: ExtensionAPI) {
 			ui?.notify("IDE selection mentioned — will be included next turn", "info");
 		},
 	});
+	const autoDiff = new AutoDiff(bridge);
+
+	pi.on("tool_call", async (event, ctx) => {
+		await autoDiff.beforeTool(event, ctx.cwd);
+	});
+
+	pi.on("tool_result", async (event) => {
+		await autoDiff.afterTool(event);
+	});
+
+	pi.on("agent_end", (event) => {
+		if (!event.willContinue && !event.awaitingAsyncWork) {
+			autoDiff.clear();
+		}
+	});
+
+	pi.on("session_switch", () => {
+		autoDiff.clear();
+	});
+
+	pi.on("session_branch", () => {
+		autoDiff.clear();
+	});
+
+	pi.on("session_tree", () => {
+		autoDiff.clear();
+	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		autoDiff.clear();
 		ui = ctx.ui as unknown as UiHandle;
 		cwd = ctx.cwd;
 		process.stdout.off("resize", refreshStatus);
@@ -62,19 +105,21 @@ export default function ideBridge(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		autoDiff.clear();
 		bridge.stop();
 		process.stdout.off("resize", refreshStatus);
 		selection = null;
 		ui = null;
 	});
 
-	// Per-turn injection of the live IDE state (deduped inside the bridge).
+	// Per-turn focus injection (file + selection); ambient IDE state stays
+	// pull-only through the ide_* tools.
 	pi.on("before_agent_start", async () => {
 		const content = bridge.getContextInjection();
 		if (content === null) return;
 		return {
 			message: {
-				customType: "ide-context",
+				customType: "ide-focus",
 				content,
 				display: false,
 				attribution: "ide",
@@ -130,13 +175,23 @@ export default function ideBridge(pi: ExtensionAPI) {
 		name: "ide_get_diagnostics",
 		label: "IDE Diagnostics",
 		description:
-			"Get language-server diagnostics (errors/warnings) from the connected IDE, optionally for one file. Positions in the result are 0-based (LSP convention).",
+			"Get diagnostics from the connected IDE, optionally for one file and one severity. Errors come first; JetBrains HTML markup is stripped. Positions in the result are 0-based (LSP convention).",
 		parameters: z.object({
 			path: z.string().optional().describe("Restrict to this file"),
+			severity: z
+				.string()
+				.optional()
+				.describe("Only this severity: error | warning | information | hint"),
 		}),
-		async execute(_id, params: { path?: string }, _signal, _onUpdate, _ctx) {
+		async execute(
+			_id,
+			params: { path?: string; severity?: string },
+			_signal,
+			_onUpdate,
+			_ctx,
+		) {
 			try {
-				const res = await bridge.getDiagnostics(params.path);
+				const res = await bridge.getDiagnostics(params.path, params.severity);
 				return text(JSON.stringify(res, null, 2));
 			} catch (err) {
 				return text(`IDE diagnostics failed: ${(err as Error).message}`, {}, true);
@@ -193,6 +248,7 @@ export default function ideBridge(pi: ExtensionAPI) {
 			const uiCtx = ctx.ui as unknown as UiHandle;
 			const arg = args.trim();
 			if (arg === "off") {
+				autoDiff.clear();
 				bridge.disconnect();
 				uiCtx.notify("IDE bridge disconnected", "info");
 				return;
@@ -205,6 +261,7 @@ export default function ideBridge(pi: ExtensionAPI) {
 					uiCtx.notify(`No IDE #${arg}; run /ide to list`, "warning");
 					return;
 				}
+				autoDiff.clear();
 				const ok = await bridge.connectTo(target.port);
 				uiCtx.notify(
 					ok ? `Connected to ${target.lock.ideName}` : "Connection failed",

@@ -7,7 +7,6 @@
  */
 
 import {
-	diagnosticList,
 	editorList,
 	initializeResult,
 	selectionOrNull,
@@ -18,7 +17,6 @@ import { PROTOCOL_VERSION, type AtMention, type Editor, type InitializeResult, t
 export interface BridgeClientEvents {
 	onSelectionChanged(sel: Selection | null): void;
 	onEditorsChanged(editors: Editor[]): void;
-	onDiagnosticsChanged(uris: string[]): void;
 	onWorkspaceChanged(folders: string[]): void;
 	onAtMentioned(mention: AtMention): void;
 	onClose(): void;
@@ -84,7 +82,7 @@ export class BridgeClient {
 		ws.onopen = () => {
 			this.call("initialize", {
 				clientName: "omp",
-				clientVersion: "0.1.4",
+				clientVersion: "0.1.5",
 				pid: process.pid,
 			})
 				.then((res) => {
@@ -202,9 +200,6 @@ export class BridgeClient {
 				break;
 			case "editors_changed":
 				this.events.onEditorsChanged(editorList(params.editors));
-				break;
-			case "diagnostics_changed":
-				this.events.onDiagnosticsChanged(stringList(params.uris));
 				break;
 			case "workspace_changed":
 				this.events.onWorkspaceChanged(stringList(params.folders));

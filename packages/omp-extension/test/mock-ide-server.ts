@@ -5,6 +5,7 @@
 
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
+import type { IdeCapabilities } from "../src/protocol";
 
 export interface RecordedCall {
 	method: string;
@@ -17,10 +18,13 @@ export class MockIdeServer {
 	folders: string[] = [];
 	editors: unknown[] = [];
 	selection: unknown = null;
+	/** Optional override for `getCurrentSelection`; defaults to `selection` when undefined. */
+	currentSelection: unknown = undefined;
 	diagnostics: unknown[] = [];
-	capabilities = { openDiff: true, diagnostics: true, executeCode: false };
+	capabilities: IdeCapabilities = { openDiff: true, diagnostics: true, executeCode: false };
 	protocolVersion = 1;
 	saveResult = true;
+	showDiffError = false;
 
 	private wss: WebSocketServer | null = null;
 	private sockets = new Set<WebSocket>();
@@ -83,6 +87,9 @@ export class MockIdeServer {
 			case "getOpenEditors":
 				return { editors: this.editors };
 			case "getCurrentSelection":
+				return {
+					selection: this.currentSelection === undefined ? this.selection : this.currentSelection,
+				};
 			case "getLatestSelection":
 				return { selection: this.selection };
 			case "getDiagnostics":
@@ -97,6 +104,8 @@ export class MockIdeServer {
 				return { closed: true };
 			case "openDiff":
 				return { status: "accepted", finalText: params.newText ?? "" };
+			case "showDiff":
+				return this.showDiffError ? new Error("diff unavailable") : { opened: true };
 			default:
 				return new Error(`unknown method: ${method}`);
 		}

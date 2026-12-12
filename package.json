@@ -1,6 +1,6 @@
 {
   "name": "omp-ide-bridge",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "type": "module",
   "description": "Unofficial community IDE bridge for Oh My Pi",
