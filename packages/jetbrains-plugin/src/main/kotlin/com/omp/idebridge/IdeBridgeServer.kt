@@ -13,6 +13,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import org.java_websocket.WebSocket
 import org.java_websocket.drafts.Draft
@@ -46,9 +47,11 @@ import java.util.concurrent.TimeUnit
  * - JSON-RPC dispatch is confined: all IntelliJ Platform state is touched on the EDT
  *   (WS worker threads block in invokeAndWait), results are sent back on the WS thread.
  *
- * Capabilities advertised: openDiff=false, diagnostics=true, executeCode=false —
- * `openDiff` returns -32601 (METHOD_NOT_FOUND). Diagnostics are passive daemon
- * highlights (DaemonCodeAnalyzerEx.processHighlights), see ProjectAdapter.
+ * Capabilities advertised: openDiff=false, showDiff=(configurable, default true),
+ * diagnostics=true, executeCode=false. `showDiff` opens a native nonmodal Diff
+ * Review window with Accept and safe Refuse actions; proposed-change `openDiff`
+ * returns -32601 (METHOD_NOT_FOUND). Diagnostics are passive daemon highlights
+ * (DaemonCodeAnalyzerEx.processHighlights), see ProjectAdapter.
  *
  * Registered as a light service (@Service); it MUST NOT also be declared in plugin.xml.
  */
@@ -61,6 +64,14 @@ class IdeBridgeServer : Disposable {
     private val startLock = Any()
     private var server: BridgeWebSocketServer? = null
     private var lockfilePath: Path? = null
+    private val diffReviews = DiffReviewCoordinator(this)
+
+    @Volatile
+    private var disposed = false
+
+    init {
+        Disposer.register(this, diffReviews)
+    }
 
     /** Native absolute paths of open projects' base paths and content roots (lockfile format, protocol.md §1). */
     @Volatile
@@ -139,6 +150,7 @@ class IdeBridgeServer : Disposable {
     }
 
     override fun dispose() {
+        disposed = true
         val s: BridgeWebSocketServer?
         synchronized(startLock) {
             s = server
@@ -306,6 +318,32 @@ class IdeBridgeServer : Disposable {
             JsonObject().apply { addProperty("opened", opened) }
         }
 
+        "showDiff" -> {
+            val uri = params.requireString("uri")
+            val oldText = params.requireString("oldText")
+            val newText = params.requireString("newText")
+            val oldExists = params.requireBoolean("oldExists")
+            val newExists = params.requireBoolean("newExists")
+            if ((!oldExists && oldText.isNotEmpty()) || (!newExists && newText.isNotEmpty())) {
+                throw RpcException.invalidParams("Missing files must have empty text")
+            }
+            val tabName = if (params?.has("tabName") == true) params.requireString("tabName") else null
+            if (!IdeBridgeSettings.getInstance().autoDiffReviewEnabled) {
+                JsonObject().apply { addProperty("opened", false) }
+            } else {
+                val path = uriToPath(uri)
+                onEdt {
+                    if (disposed || ApplicationManager.getApplication().isDisposed) {
+                        throw RpcException(ErrorCodes.INTERNAL_ERROR, "IDE Bridge is shutting down")
+                    }
+                    val project = workspaceProjectForPath(path)
+                        ?: throw RpcException.invalidParams("Path is outside open workspace roots: $uri")
+                    diffReviews.showDiff(project, path, oldText, newText, oldExists, newExists, tabName)
+                }
+                JsonObject().apply { addProperty("opened", true) }
+            }
+        }
+
         "checkDocumentDirty" -> withFile(params) { adapter, path ->
             JsonObject().apply { addProperty("isDirty", adapter.isDirty(path)) }
         }
@@ -342,6 +380,7 @@ class IdeBridgeServer : Disposable {
         addProperty("protocolVersion", 1)
         add("capabilities", JsonObject().apply {
             addProperty("openDiff", false)
+            addProperty("showDiff", IdeBridgeSettings.getInstance().autoDiffReviewEnabled)
             addProperty("diagnostics", true)
             addProperty("executeCode", false)
         })
@@ -376,14 +415,18 @@ class IdeBridgeServer : Disposable {
         return ProjectManager.getInstance().openProjects.firstOrNull { !it.isDisposed }
     }
 
-    /** Project whose workspace root contains [path], preferring the most specific root. */
-    private fun projectForPath(path: String): Project? {
+    /** Project whose workspace root strictly contains [path], preferring the most specific root. */
+    private fun workspaceProjectForPath(path: String): Project? {
         val matchingRoot = collectWorkspaceRoots()
             .asSequence()
             .filter { isUnder(it.path, path) }
             .maxByOrNull { rootSpecificity(it.path) }
-        return matchingRoot?.project ?: activeOrFirstProject()
+        return matchingRoot?.project
     }
+
+    /** Project whose workspace root contains [path], falling back to the active project. */
+    private fun projectForPath(path: String): Project? =
+        workspaceProjectForPath(path) ?: activeOrFirstProject()
 
     private data class WorkspaceRoot(val project: Project, val path: String)
 
@@ -440,6 +483,7 @@ class IdeBridgeServer : Disposable {
         if (lastActiveProject === project) lastActiveProject = null
         // projectClosed fires while the project is still listed; defer past disposal.
         ApplicationManager.getApplication().invokeLater {
+            diffReviews.closeProject(project)
             refreshWorkspace()
             publishEditorsChanged()
         }

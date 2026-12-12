@@ -4,6 +4,9 @@ import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerEx
 import com.intellij.codeInsight.daemon.impl.HighlightInfo
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
@@ -18,8 +21,19 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.File
+import java.io.IOException
 import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.attribute.FileTime
+
+enum class RefuseOutcome {
+    RESTORED,
+    UNSAVED_EDITOR,
+    MODIFIED_ON_DISK,
+    PROJECT_DISPOSED,
+}
 
 /**
  * Per-project bridge to IntelliJ Platform APIs (protocol.md §4).
@@ -138,6 +152,115 @@ class ProjectAdapter(private val project: Project) : Disposable {
         if (!fem.isFileOpen(file)) return false
         fem.closeFile(file)
         return true
+    }
+
+    /**
+     * Reverts an OMP edit back to [oldText]/[oldExists] only if no later disk
+     * changes or unsaved IDE edits exist.
+     *
+     * Must be invoked off the EDT: disk snapshot verification and VFS refresh
+     * run on the calling worker thread, and only the document check + VFS write
+     * command hop onto the EDT.
+     */
+    fun refuseDiff(
+        path: String,
+        oldText: String,
+        newText: String,
+        oldExists: Boolean,
+        newExists: Boolean,
+    ): RefuseOutcome {
+        val application = ApplicationManager.getApplication()
+        check(!application.isDispatchThread) { "refuseDiff must be called off the EDT" }
+
+        val target = Paths.get(path)
+        val fileSystem = LocalFileSystem.getInstance()
+        val documents = FileDocumentManager.getInstance()
+
+        // 1. Pre-check unsaved editor changes before touching disk/VFS.
+        var file = fileSystem.findFileByPath(path)
+        var preCheck: RefuseOutcome? = null
+        application.invokeAndWait({
+            preCheck = when {
+                project.isDisposed -> RefuseOutcome.PROJECT_DISPOSED
+                file?.let { documents.getCachedDocument(it) }?.let { documents.isDocumentUnsaved(it) } == true ->
+                    RefuseOutcome.UNSAVED_EDITOR
+                else -> null
+            }
+        }, ModalityState.defaultModalityState())
+        preCheck?.let { return it }
+
+        // 2. Verify full disk bytes off the EDT so large reads never block UI.
+        val expectedBytes = newText.toByteArray(StandardCharsets.UTF_8)
+        var verifiedMtime: FileTime? = null
+        var verifiedSize: Long = -1L
+        if (newExists) {
+            if (!Files.isRegularFile(target)) return RefuseOutcome.MODIFIED_ON_DISK
+            verifiedSize = Files.size(target)
+            if (verifiedSize != expectedBytes.size.toLong()) return RefuseOutcome.MODIFIED_ON_DISK
+            verifiedMtime = Files.getLastModifiedTime(target)
+            if (!Files.readAllBytes(target).contentEquals(expectedBytes)) return RefuseOutcome.MODIFIED_ON_DISK
+        } else if (!Files.notExists(target)) {
+            return RefuseOutcome.MODIFIED_ON_DISK
+        }
+
+        // 3. Refresh VFS off the EDT.
+        file?.refresh(false, false)
+        file = fileSystem.refreshAndFindFileByPath(path)?.takeIf { it.isValid }
+        val parentPath = target.parent
+        val parent = if (oldExists && file == null && parentPath != null) {
+            fileSystem.refreshAndFindFileByPath(parentPath.toString())
+        } else {
+            null
+        }
+
+        // 4. Re-verify metadata & unsaved document state inside an EDT write command.
+        var outcome = RefuseOutcome.PROJECT_DISPOSED
+        application.invokeAndWait({
+            if (project.isDisposed) {
+                outcome = RefuseOutcome.PROJECT_DISPOSED
+                return@invokeAndWait
+            }
+            WriteCommandAction.runWriteCommandAction(project, "OMP: Refuse", null, Runnable {
+                val document = file?.let { documents.getCachedDocument(it) }
+                if (document != null && documents.isDocumentUnsaved(document)) {
+                    outcome = RefuseOutcome.UNSAVED_EDITOR
+                    return@Runnable
+                }
+                // Fast metadata check to catch concurrent disk writes without full I/O on EDT.
+                if (newExists) {
+                    if (!Files.isRegularFile(target) ||
+                        Files.size(target) != verifiedSize ||
+                        Files.getLastModifiedTime(target) != verifiedMtime
+                    ) {
+                        outcome = RefuseOutcome.MODIFIED_ON_DISK
+                        return@Runnable
+                    }
+                } else if (!Files.notExists(target)) {
+                    outcome = RefuseOutcome.MODIFIED_ON_DISK
+                    return@Runnable
+                }
+
+                if (oldExists) {
+                    var restoredFile = file
+                    if (restoredFile == null || !restoredFile.isValid) {
+                        if (parent == null || !parent.isValid || !parent.isDirectory) {
+                            throw IOException("Missing parent directory for $path")
+                        }
+                        restoredFile = parent.createChildData(this, target.fileName.toString())
+                    }
+                    restoredFile.setBinaryContent(oldText.toByteArray(StandardCharsets.UTF_8))
+                } else {
+                    val createdFile = file
+                    if (createdFile == null || !createdFile.isValid) {
+                        outcome = RefuseOutcome.MODIFIED_ON_DISK
+                        return@Runnable
+                    }
+                    createdFile.delete(this)
+                }
+                outcome = RefuseOutcome.RESTORED
+            })
+        }, ModalityState.defaultModalityState())
+        return outcome
     }
 
     private fun findFile(path: String): VirtualFile =

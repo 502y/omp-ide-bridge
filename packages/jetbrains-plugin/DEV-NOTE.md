@@ -24,7 +24,7 @@ Prerequisites: JDK 17+ (wrapper is committed).
 
 ```bash
 cd packages/jetbrains-plugin
-./gradlew buildPlugin                    # -> build/distributions/omp-ide-bridge-jetbrains-0.1.0.zip
+./gradlew buildPlugin                    # -> build/distributions/omp-ide-bridge-jetbrains-0.1.2.zip
 ./gradlew verifyPlugin                   # binary compatibility vs the compile SDK
 ./gradlew runIde                         # manual smoke test in a sandbox IDE
 ```
@@ -42,10 +42,17 @@ Target SDK is pinned in `gradle.properties` (`platformType=IC`, `platformVersion
 | `ProjectAdapter.kt` | Project service: selections, editors, files, diagnostics, URI conversion |
 | `Listeners.kt` | Startup activity, project changes, module-root changes, diagnostics notifications, cleanup |
 | `MentionAction.kt` | Editor context-menu action that sends `at_mentioned` |
+| `IdeBridgeSettings.kt` | Persistent settings (`autoDiffReviewEnabled`) and Tools configurable UI |
+| `DiffReviewWindow.kt` | Tabbed nonmodal Diff Review window coordinator per project |
 
 Diagnostics use the semi-internal `DaemonCodeAnalyzerEx.processHighlights` API to
 read already-computed highlights. The plugin verifier accepts it on both tested
 IDE versions, but it remains a compatibility risk because it is not public API.
+`showDiff` opens a reusable tabbed nonmodal Diff Review window per project for
+read-only before/after snapshots inside open workspace roots (configurable under
+**Settings | Tools | OMP IDE Bridge**). Accept closes the tab; Refuse verifies
+disk contents off the EDT and restores via a VFS write command only when no newer
+disk edits or unsaved editor changes exist.
 `openDiff` is intentionally unsupported and returns `-32601`.
 
 Services are **light services** (`@Service` annotation) and deliberately NOT declared in

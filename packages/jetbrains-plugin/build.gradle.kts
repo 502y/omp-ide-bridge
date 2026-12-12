@@ -4,7 +4,7 @@ plugins {
 }
 
 group = "community.omp.idebridge"
-version = "0.1.1"
+version = "0.1.2"
 
 repositories {
     mavenCentral()

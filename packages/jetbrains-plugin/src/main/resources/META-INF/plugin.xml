@@ -1,7 +1,7 @@
 <idea-plugin url="https://github.com/502y/omp-ide-bridge">
     <id>community.omp.idebridge</id>
     <name>OMP IDE Bridge (Community)</name>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
     <vendor url="https://github.com/502y">502y</vendor>
 
     <description><![CDATA[
@@ -10,6 +10,7 @@
             <li>Shares the active file, current selection, open editors, and IDE diagnostics.</li>
             <li>Lets connected OMP agents open files, save documents, and inspect diagnostics.</li>
             <li>Adds an editor action that mentions the selected code in the next OMP turn.</li>
+            <li>Reviews OMP changes in a tabbed native Diff Window with Accept and safe Refuse actions (configurable under Settings | Tools | OMP IDE Bridge).</li>
         </ul>
         <p>
             Communication uses an authenticated WebSocket bound to 127.0.0.1.
@@ -21,12 +22,12 @@
     ]]></description>
 
     <change-notes><![CDATA[
-        <p>Multi-repository workspace fixes.</p>
+        <p>Native post-edit diff review with Accept and Refuse.</p>
         <ul>
-            <li>Discover OMP sessions from project base directories and attached module content roots.</li>
-            <li>Refresh workspace discovery when module roots change.</li>
-            <li>Route file operations to the project with the most specific matching root.</li>
-            <li>Update the OMP-side extension to 0.1.3 for workspace context and cross-platform URI fixes.</li>
+            <li>Tabbed nonmodal Diff Review window for OMP edits (configurable in Settings | Tools | OMP IDE Bridge).</li>
+            <li>Accept keeps changes; Refuse safely restores the reviewed file state without overwriting later disk or unsaved editor edits.</li>
+            <li>Supports new and deleted files, including empty files, restricted to open workspace roots.</li>
+            <li>Compatibility verified against IntelliJ IDEA Community 2023.1.7 and 2024.3.1.</li>
         </ul>
     ]]></change-notes>
 
@@ -41,6 +42,10 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <postStartupActivity implementation="com.omp.idebridge.IdeBridgeStartupActivity"/>
+        <applicationConfigurable parentId="tools"
+                                 id="community.omp.idebridge.settings"
+                                 displayName="OMP IDE Bridge"
+                                 instance="com.omp.idebridge.IdeBridgeConfigurable"/>
     </extensions>
 
     <projectListeners>
