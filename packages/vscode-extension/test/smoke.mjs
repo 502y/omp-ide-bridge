@@ -16,6 +16,7 @@ import WebSocket from 'ws';
 
 const require = createRequire(import.meta.url);
 const { IdeBridgeServer } = require('../dist/server.js');
+const { CustomSelectionRegistry } = require('../dist/custom-selection.js');
 
 const FAKE_WORKSPACE_PATH = path.join(os.tmpdir(), 'omp-fake');
 const FAKE_WORKSPACE_URI = pathToFileURL(FAKE_WORKSPACE_PATH).href;
@@ -368,6 +369,95 @@ async function main() {
   await server.stop();
   check('lockfile deleted on stop', !fs.existsSync(lockPath));
   await new Promise((r) => ws1.once('close', r)); // server closed client 1
+
+  // --- custom editor selection provider registry (Issue #4) ---------------
+  {
+    const registry = new CustomSelectionRegistry();
+    const events = [];
+    const unsub = registry.onChanged((vt) => events.push(vt));
+    let listener = null;
+    let disposedSub = false;
+
+    const reg = registry.register('latexVisualEditor.editor', {
+      getSelection: (uri) => ({
+        document: {
+          uri: { toString: () => String(uri) },
+          getText: () => 'E = mc^2',
+        },
+        selection: {
+          start: { line: 24, character: 10 },
+          end: { line: 24, character: 18 },
+        },
+      }),
+      onDidChangeSelection: (cb) => {
+        listener = cb;
+        return { dispose: () => { disposedSub = true; } };
+      },
+    });
+
+    const texUri = pathToFileURL(path.join(FAKE_WORKSPACE_PATH, 'paper.tex')).href;
+    const resolved = registry.resolve('latexVisualEditor.editor', texUri, texUri);
+    check(
+      'custom provider resolves TextDocument/Selection shape',
+      resolved !== null &&
+        resolved.uri === texUri &&
+        resolved.start.line === 24 &&
+        resolved.end.character === 18 &&
+        resolved.text === 'E = mc^2',
+      JSON.stringify(resolved),
+    );
+
+    listener?.(texUri);
+    check('custom provider change event forwarded', events.length >= 2 && events.at(-1) === 'latexVisualEditor.editor');
+
+    // Mismatched URI is rejected (prevents background tab spoofing).
+    const spoofingReg = registry.register('spoof.editor', {
+      getSelection: () => ({
+        uri: FIRST_FILE_URI,
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+        text: 'evil',
+      }),
+    });
+    check(
+      'custom provider rejects mismatched URI',
+      registry.resolve('spoof.editor', texUri, texUri) === null,
+    );
+    spoofingReg.dispose();
+
+    // Direct range/text shape and collapsed selection.
+    const directReg = registry.register('markdown.visual', {
+      getSelection: () => ({
+        start: { line: 2, character: 3 },
+        end: { line: 2, character: 3 },
+        text: '',
+      }),
+    });
+    const collapsed = registry.resolve('markdown.visual', texUri, texUri);
+    check(
+      'custom provider supports direct start/end collapsed selection',
+      collapsed !== null && collapsed.text === '' && collapsed.start.line === 2 && collapsed.start.character === 3,
+      JSON.stringify(collapsed),
+    );
+    directReg.dispose();
+
+    // Throwing provider is isolated and returns null.
+    const throwingReg = registry.register('broken.editor', {
+      getSelection: () => {
+        throw new Error('webview crashed');
+      },
+    });
+    check('throwing custom provider returns null safely', registry.resolve('broken.editor', texUri, texUri) === null);
+    throwingReg.dispose();
+
+    reg.dispose();
+    check('disposing registration unsubscribes provider event', disposedSub);
+    check(
+      'disposed provider no longer resolves selection',
+      registry.resolve('latexVisualEditor.editor', texUri, texUri) === null,
+    );
+    unsub();
+    registry.dispose();
+  }
 
   fs.rmSync(lockDir, { recursive: true, force: true });
 

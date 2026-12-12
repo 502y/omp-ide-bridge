@@ -22,6 +22,14 @@ import type {
   Selection,
   Unsubscribe,
 } from './adapter';
+import {
+  CustomSelectionRegistry,
+  type CustomSelectionProviderLike,
+  type CustomSelectionSnapshot,
+} from './custom-selection';
+
+export type CustomSelectionProvider = CustomSelectionProviderLike<vscode.Uri>;
+export type { CustomSelectionSnapshot };
 
 const SEVERITY_BY_VSCODE: Record<vscode.DiagnosticSeverity, DiagnosticSeverity> = {
   [vscode.DiagnosticSeverity.Error]: 'error',
@@ -32,6 +40,16 @@ const SEVERITY_BY_VSCODE: Record<vscode.DiagnosticSeverity, DiagnosticSeverity> 
 
 export class VscodeAdapter implements IdeAdapter {
   private latestSelection: Selection | null = null;
+  private readonly customSelections = new CustomSelectionRegistry();
+
+  registerSelectionProvider(viewType: string, provider: CustomSelectionProvider): vscode.Disposable {
+    const registration = this.customSelections.register(viewType, provider);
+    return new vscode.Disposable(() => registration.dispose());
+  }
+
+  dispose(): void {
+    this.customSelections.dispose();
+  }
 
   // ------------------------------------------------------------ methods
 
@@ -40,12 +58,12 @@ export class VscodeAdapter implements IdeAdapter {
   }
 
   getOpenEditors(): { editors: Editor[] } {
-    // One entry per open text tab; isActive = active tab of the active group.
+    // One entry per open text or custom editor tab; isActive = active tab of the active group.
     const byUri = new Map<string, boolean>();
     const activeGroup = vscode.window.tabGroups.activeTabGroup;
     for (const group of vscode.window.tabGroups.all) {
       for (const tab of group.tabs) {
-        if (tab.input instanceof vscode.TabInputText) {
+        if (tab.input instanceof vscode.TabInputText || tab.input instanceof vscode.TabInputCustom) {
           const uri = tab.input.uri.toString();
           const isActive = group === activeGroup && group.activeTab === tab;
           byUri.set(uri, (byUri.get(uri) ?? false) || isActive);
@@ -108,7 +126,10 @@ export class VscodeAdapter implements IdeAdapter {
   async closeTab(uri: string): Promise<{ closed: boolean }> {
     for (const group of vscode.window.tabGroups.all) {
       for (const tab of group.tabs) {
-        if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri) {
+        if (
+          (tab.input instanceof vscode.TabInputText || tab.input instanceof vscode.TabInputCustom) &&
+          tab.input.uri.toString() === uri
+        ) {
           return { closed: await vscode.window.tabGroups.close(tab) };
         }
       }
@@ -177,9 +198,19 @@ export class VscodeAdapter implements IdeAdapter {
       }),
       // Focus moved to another editor / no editor → report current (possibly null).
       vscode.window.onDidChangeActiveTextEditor(() => emit()),
+      // Switching to or between custom editor tabs does not always fire activeTextEditor.
+      vscode.window.tabGroups.onDidChangeTabs(() => emit()),
     ];
+    const unsubCustom = this.customSelections.onChanged((viewType) => {
+      const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+      if (!(input instanceof vscode.TabInputCustom) || input.viewType !== viewType) return;
+      const sel = this.currentSelection();
+      if (sel && sel.text.length > 0) this.latestSelection = sel;
+      emit();
+    });
     return () => {
       clearTimeout(timer);
+      unsubCustom();
       for (const s of subs) s.dispose();
     };
   }
@@ -223,6 +254,10 @@ export class VscodeAdapter implements IdeAdapter {
   // ------------------------------------------------------------ private
 
   private currentSelection(): Selection | null {
+    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (input instanceof vscode.TabInputCustom) {
+      return this.customSelections.resolve(input.viewType, input.uri.toString(), input.uri);
+    }
     const editor = vscode.window.activeTextEditor;
     if (!editor) return null;
     return this.selectionFromEditor(editor);

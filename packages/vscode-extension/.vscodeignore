@@ -4,3 +4,4 @@ test/**
 tsconfig.json
 esbuild.config.mjs
 package-lock.json
+dist/custom-selection.js

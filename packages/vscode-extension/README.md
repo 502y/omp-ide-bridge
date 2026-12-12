@@ -31,8 +31,9 @@ lockfile discovery.
 - Connected agents can inspect diagnostics, open files, save documents, and open
   reviewable diffs.
 - Multi-root workspaces refresh OMP discovery when folders are added or removed.
-  Update the OMP-side extension to 0.1.3 for the full workspace list in context
-  and cross-platform file URI fixes.
+- Custom editors (`TabInputCustom`) are reported in open editors, and custom editor
+  extensions can register a selection provider via
+  `vscode.extensions.getExtension('502y.omp-ide-bridge')?.exports?.registerSelectionProvider(viewType, provider)`.
 
 ## Security and privacy
 

@@ -9,12 +9,30 @@ import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import type { Selection } from './adapter';
 import { IdeBridgeServer } from './server';
-import { VscodeAdapter } from './vscode-adapter';
+import {
+  VscodeAdapter,
+  type CustomSelectionProvider,
+  type CustomSelectionSnapshot,
+} from './vscode-adapter';
+
+export type { CustomSelectionProvider, CustomSelectionSnapshot };
+
+/**
+ * Public extension API returned by `activate()`.
+ *
+ * Custom editors (Webview-based `CustomEditorProvider` extensions) can register
+ * a selection provider by `viewType` so OMP receives their active selections
+ * without coupling this bridge to specific third-party extensions.
+ */
+export interface OmpIdeBridgeApi {
+  readonly apiVersion: 1;
+  registerSelectionProvider(viewType: string, provider: CustomSelectionProvider): vscode.Disposable;
+}
 
 let server: IdeBridgeServer | undefined;
 let extensionContext: vscode.ExtensionContext | undefined;
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+export async function activate(context: vscode.ExtensionContext): Promise<OmpIdeBridgeApi> {
   extensionContext = context;
   const adapter = new VscodeAdapter();
   server = new IdeBridgeServer({
@@ -47,7 +65,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     server.broadcast('at_mentioned', { selection, text: formatMention(selection) });
   });
 
-  context.subscriptions.push(status, mentionCmd, { dispose: () => connSub() });
+  context.subscriptions.push(status, mentionCmd, { dispose: () => connSub() }, adapter);
+
+  return {
+    apiVersion: 1,
+    registerSelectionProvider(viewType: string, provider: CustomSelectionProvider): vscode.Disposable {
+      return adapter.registerSelectionProvider(viewType, provider);
+    },
+  };
 }
 
 export async function deactivate(): Promise<void> {

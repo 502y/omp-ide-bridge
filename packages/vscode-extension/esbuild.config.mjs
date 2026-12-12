@@ -25,4 +25,11 @@ await esbuild.build({
   outfile: 'dist/server.js',
 });
 
-console.log('built dist/extension.js and dist/server.js');
+// Standalone custom-selection registry bundle for smoke testing without vscode host.
+await esbuild.build({
+  ...shared,
+  entryPoints: ['src/custom-selection.ts'],
+  outfile: 'dist/custom-selection.js',
+});
+
+console.log('built dist/extension.js, dist/server.js, and dist/custom-selection.js');
